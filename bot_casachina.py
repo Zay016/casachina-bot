@@ -1,4 +1,7 @@
+import os
+import smtplib
 import pandas as pd
+from email.message import EmailMessage
 from datetime import datetime
 from playwright.sync_api import sync_playwright
 
@@ -79,9 +82,39 @@ def generar_excel(df, nombre_archivo, fecha):
         ws.column_dimensions["B"].width = 18
 
 
+def enviar_mail(nombre_archivo, cantidad):
+    remitente = os.environ["MAIL_REMITENTE"]
+    password = os.environ["MAIL_PASSWORD"]
+    destinatario = os.environ["MAIL_DESTINATARIO"]
+
+    msg = EmailMessage()
+    msg["Subject"] = f"Precios Casa China - {datetime.now().strftime('%Y-%m-%d')}"
+    msg["From"] = remitente
+    msg["To"] = destinatario
+    msg.set_content(
+        f"Adjunto el listado de precios de Casa China.\n\n"
+        f"Fecha: {datetime.now().strftime('%Y-%m-%d %H:%M')}\n"
+        f"Productos: {cantidad}\n"
+    )
+    with open(nombre_archivo, "rb") as f:
+        msg.add_attachment(
+            f.read(),
+            maintype="application",
+            subtype="vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            filename=nombre_archivo,
+        )
+
+    with smtplib.SMTP_SSL("smtp.gmail.com", 465) as smtp:
+        smtp.login(remitente, password)
+        smtp.send_message(msg)
+    print(f"Mail enviado a {destinatario}")
+
+
 if __name__ == "__main__":
     df_resultados = scrape_casachina()
     fecha = datetime.now().strftime("%Y-%m-%d")
     nombre_archivo = "precios_casachina.xlsx"
     generar_excel(df_resultados, nombre_archivo, fecha)
     print(f"\nArchivo generado: {nombre_archivo} ({len(df_resultados)} productos)")
+
+    enviar_mail(nombre_archivo, len(df_resultados))
