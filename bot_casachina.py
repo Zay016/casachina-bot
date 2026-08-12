@@ -24,6 +24,7 @@ import smtplib
 import sys
 import time
 import unicodedata
+import urllib.error
 import urllib.request
 from datetime import datetime
 from email.message import EmailMessage
@@ -38,6 +39,12 @@ SITEMAP_URL = f"{BASE_URL}/sitemap.xml"
 # bloqueo, cambio de formato). Se aborta y se avisa en vez de mandar una lista
 # incompleta. El catalogo real ronda los 1400 productos.
 MINIMO_CATALOGO = 500
+
+# Si la proporcion de articulos sin precio supera el umbral, se considera que la
+# corrida fallo (web caida o cambio de estructura) y NO se envia la lista: se
+# manda un aviso. Con una lista de articulos exactos el listado deberia salir
+# casi entero, asi que el umbral puede ser mas exigente que antes.
+UMBRAL_NO_ENCONTRADO = 0.4
 
 PAUSA_ENTRE_PEDIDOS = 0.25
 REINTENTOS = 3
@@ -232,6 +239,21 @@ def scrape_casachina():
     return pd.DataFrame(resultados)
 
 
+def sitio_disponible(url=BASE_URL, timeout=25):
+    """Chequeo rapido: True si la web responde (aunque sea 404/403), False si el
+    dominio no resuelve, no conecta o hace timeout. Evita scrapear al vacio."""
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    try:
+        urllib.request.urlopen(req, timeout=timeout).close()
+        return True
+    except urllib.error.HTTPError:
+        # Responde con codigo de error (403/404/etc): el sitio esta vivo.
+        return True
+    except Exception as e:
+        print(f"Web no disponible: {e}")
+        return False
+
+
 def _credenciales():
     return (os.environ["MAIL_REMITENTE"],
             os.environ["MAIL_PASSWORD"],
@@ -271,6 +293,30 @@ def enviar_mail(nombre_archivo, resumen):
     print(f"Mail enviado a {destinatario}")
 
 
+def enviar_alerta(mensaje):
+    """Aviso corto (sin adjunto) cuando NO se pudieron obtener precios.
+    Evita mandar una lista llena de 'No encontrado'."""
+    remitente, password, destinatario = _credenciales()
+
+    msg = EmailMessage()
+    msg["Subject"] = (f"[ATENCION] Precios Casa China NO actualizados - "
+                      f"{datetime.now().strftime('%Y-%m-%d')}")
+    msg["From"] = remitente
+    msg["To"] = destinatario
+    msg.set_content(
+        f"{mensaje}\n\n"
+        f"Fecha: {datetime.now().strftime('%Y-%m-%d %H:%M')}\n\n"
+        f"(No se adjunta lista porque los datos no son validos. "
+        f"Se reintentara en la proxima corrida programada.)\n"
+    )
+
+    with smtplib.SMTP_SSL("smtp.gmail.com", 465) as smtp:
+        smtp.login(remitente, password)
+        smtp.send_message(msg)
+
+    print(f"Alerta enviada a {destinatario}")
+
+
 def generar_excel(df, nombre_archivo, fecha):
     """A1: proveedor | A2: fecha | A3: vacia | A4: encabezados | A5+: datos."""
     with pd.ExcelWriter(nombre_archivo, engine="openpyxl") as writer:
@@ -283,7 +329,26 @@ def generar_excel(df, nombre_archivo, fecha):
 
 
 if __name__ == "__main__":
-    df_resultados = scrape_casachina()
+    # 1) Chequeo previo: si la web no responde, avisar y salir.
+    if not sitio_disponible():
+        print("La web de Casa China no responde. No se scrapea ni se envia lista.")
+        enviar_alerta(
+            f"La web de Casa China ({BASE_URL}) no esta respondiendo, "
+            f"por lo que hoy NO se pudieron actualizar los precios."
+        )
+        sys.exit(0)
+
+    try:
+        df_resultados = scrape_casachina()
+    except Exception as e:
+        # Ej: el sitemap vino corto o cambio de formato. Avisar en vez de morir
+        # en silencio o mandar una lista incompleta.
+        print(f"La corrida se cayo: {e}")
+        enviar_alerta(
+            f"El bot de Casa China no pudo leer el catalogo de la web y hoy NO "
+            f"actualizo los precios.\n\nDetalle tecnico: {e}"
+        )
+        sys.exit(0)
 
     total = len(df_resultados)
     no_disp = int((df_resultados["Precio"] == TEXTO_NO_DISPONIBLE).sum()) if total else 0
@@ -291,10 +356,33 @@ if __name__ == "__main__":
     con_precio = int(df_resultados["Precio"].str.startswith("$").sum()) if total else 0
     sin_stock = total - no_disp - sin_precio - con_precio
 
+    # 2) Guardia final: la lista es de articulos exactos, asi que casi todos
+    #    deberian traer precio. Si faltan demasiados, algo se rompio (web caida
+    #    a mitad, cambio de estructura, o el local renombro medio catalogo) y
+    #    conviene avisar en vez de mandar una exportacion a medias.
+    faltantes = total - con_precio
+    if total == 0 or faltantes / total >= UMBRAL_NO_ENCONTRADO:
+        print(f"Corrida fallida: {faltantes}/{total} sin precio. No se envia la lista.")
+        enviar_alerta(
+            f"El bot de Casa China no pudo obtener precios validos: "
+            f"{faltantes} de {total} articulos quedaron sin precio "
+            f"({no_disp} sin ficha en la web, {sin_precio} con error de lectura). "
+            f"Puede que la web este caida o haya cambiado su estructura. Revisar el bot."
+        )
+        sys.exit(0)
+
+    # Aviso suave: la exportacion sale igual, pero conviene revisar la lista.
+    if no_disp:
+        print(f"AVISO: {no_disp} articulo(s) ya no figuran en la web. "
+              f"Revisar si los dieron de baja o les cambiaron el nombre.")
+
     fecha = datetime.now().strftime("%Y-%m-%d")
     nombre_archivo = "precios_casachina.xlsx"
     generar_excel(df_resultados, nombre_archivo, fecha)
+
     print(f"\nArchivo generado: {nombre_archivo} ({total} filas)")
+    print(f"Con precio: {con_precio} | Sin stock/consultar: {sin_stock} | "
+          f"Error de lectura: {sin_precio} | Sin ficha en la web: {no_disp}")
 
     enviar_mail(nombre_archivo, {
         "filas": total,
