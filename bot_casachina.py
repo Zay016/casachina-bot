@@ -17,6 +17,7 @@ cada uno. Resultado: la busqueda es exhaustiva y no depende de como rankee la we
 """
 
 import gzip
+import html as html_mod
 import io
 import os
 import re
@@ -49,10 +50,30 @@ UMBRAL_NO_ENCONTRADO = 0.4
 PAUSA_ENTRE_PEDIDOS = 0.25
 REINTENTOS = 3
 
+# False -> se exporta el PRECIO DE LISTA (el numero grande de la ficha). Es el
+#          criterio con el que se armo la lista del usuario: al cruzar su archivo
+#          "EXPOR - CASA CHINA 1708.xlsx" contra el catalogo leido de ahi, dieron
+#          65 de 65 iguales en nombre y precio.
+# True  -> se exporta el precio "con Transferencia o deposito" (5% menos).
+# Ver la explicacion completa en leer_ficha().
+PRECIO_CON_TRANSFERENCIA = False
+
+# El precio con transferencia vive en un bloque aparte, debajo del precio grande.
+RE_PRECIO_TRANSFERENCIA = re.compile(
+    r'js-payment-discount-price-product.*?(\$\s?[\d.]+,\d{2})', re.S)
+
 # Evita UnicodeEncodeError al imprimir nombres con caracteres especiales
 sys.stdout.reconfigure(encoding="utf-8")
 
-# Articulos a exportar, con el nombre exacto como figura en la web.
+# Lista de articulos a exportar. Viene del archivo del usuario
+# "EXPOR - CASA CHINA 1708.xlsx" (65 articulos, 2026-08-17).
+#
+# OJO: son articulos EXACTOS, con marca y presentacion, tal como figuran en la
+# web. No son terminos de busqueda: antes la lista tenia nombres genericos
+# ("Salsa Soja Kikkoman") y el bot traia todas las presentaciones que existieran.
+# Ahora se exporta exactamente esto, ni mas ni menos, y en este orden.
+#
+# Para agregar o sacar articulos: copiar el nombre tal cual aparece en la web.
 ARTICULOS = [
     "5 Especias (El Castillo) x50gr",
     "Aceite de Sesamo (Kadoya) x327ml",
@@ -181,8 +202,20 @@ def leer_ficha(slug):
     """Devuelve (nombre, precio) leyendo la ficha del producto.
 
     El <title> trae el nombre tal como se muestra (que puede diferir del slug:
-    el slug dice 'nutrasem' y el nombre 'Nutra Sem'). El precio sale del meta
-    twitter:data1."""
+    el slug dice 'nutrasem' y el nombre 'Nutra Sem').
+
+    Sobre el precio: desde el 2026-08-17 la web muestra DOS. Casa China subio el
+    precio de lista 5,26% y agrego un 5% de descuento por transferencia, con lo
+    cual el de transferencia quedo igual al que regia antes. Ejemplo:
+        precio de lista            $23.157,89   (meta twitter:data1)
+        con transferencia/deposito $22.000,00   (bloque js-payment-discount-...)
+
+    Se exporta el DE LISTA, que es el criterio con el que el usuario armo su
+    lista: su archivo EXPOR coincidia 65/65 con el catalogo leido de este mismo
+    meta. Los dos arroces Kometo lo confirman: no los remarcaron, y ahi el
+    archivo del usuario coincide con el de lista y NO con el de transferencia.
+    Manteniendo este criterio, cuando el local cambie precios la lista los sigue
+    sola, sin decisiones nuevas."""
     html_ficha = descargar(f"{BASE_URL}/productos/{slug}/")
 
     m = re.search(r"<title>(.*?)</title>", html_ficha, re.S)
@@ -193,6 +226,11 @@ def leer_ficha(slug):
 
     m = re.search(r'name="twitter:data1"\s+content="([^"]*)"', html_ficha)
     precio = (m.group(1) if m else "").replace(" ARS", "").strip()
+
+    if PRECIO_CON_TRANSFERENCIA:
+        m = RE_PRECIO_TRANSFERENCIA.search(html_ficha)
+        if m:
+            precio = html_mod.unescape(m.group(1)).replace(" ", "").strip()
 
     if not precio or precio.lower() == "consultar":
         # Sin precio publicado: distinguir "sin stock" de "a consultar".
