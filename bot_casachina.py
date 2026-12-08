@@ -65,82 +65,18 @@ RE_PRECIO_TRANSFERENCIA = re.compile(
 # Evita UnicodeEncodeError al imprimir nombres con caracteres especiales
 sys.stdout.reconfigure(encoding="utf-8")
 
-# Lista de articulos a exportar. Viene del archivo del usuario
-# "EXPOR - CASA CHINA 1708.xlsx" (65 articulos, 2026-08-17).
-#
-# OJO: son articulos EXACTOS, con marca y presentacion, tal como figuran en la
-# web. No son terminos de busqueda: antes la lista tenia nombres genericos
-# ("Salsa Soja Kikkoman") y el bot traia todas las presentaciones que existieran.
-# Ahora se exporta exactamente esto, ni mas ni menos, y en este orden.
-#
-# Para agregar o sacar articulos: copiar el nombre tal cual aparece en la web.
-ARTICULOS = [
-    "5 Especias (El Castillo) x50gr",
-    "Aceite de Sesamo (Kadoya) x327ml",
-    "Aceite de Sesamo Puro (Kadoya) x654ml",
-    "Aceite de Sesamo Gourmet (Nutra Sem) x250ml",
-    "Aceite a la Trufa Blanca (San Giorgio) x70ml",
-    "Aceite de trufa blanca (San Giorgio) x250 ml",
-    "Ají Merken Molido (Valle Imperial) x100gr",
-    "Aji Panka (Casa China) x100gr",
-    "Ajinomoto Glutamato (DMD Bridge) x1kg",
-    "Alga Kombu (Jin Hai Lin) x150gr",
-    "Alga Nori Premium (Yaki Sushi) x100u",
-    "Arroz Fortuna (Casa China) x1kg",
-    "Arroz Fortuna (Kometo) x5kg",
-    "Arroz Fortuna (Kometo) x10kg",
-    "Golden curry hot (S&B) x220gr",
-    "Fideos de Arroz (Mama) 5mm x400gr",
-    "Fideos finos (ChaoSheng) x454gr",
-    "Fideos de Arroz Tradicionales (Soyarroz) x300gr",
-    "Fideos de Arroz Vermicelli (Mama) x225gr",
-    "Fideos Harusame (LongKou) x300gr",
-    "Fideos Somen (Takao Koshi Jiman) x360gr",
-    "Harina de Arroz (Dicomere) x1kg",
-    "Harina de Garbanzo (Dicomere) x450gr",
-    "Harina de Soja Completa Tostada (Yin Yang) x500gr",
-    "Hondashi (Ajino-moto) x500gr",
-    "Maiz Cancha Blanco (Casa China) x500gr",
-    "Maiz Cancha Roja (Casa China) x500gr",
-    "Maiz chuspillo (Casa China) x1kg",
-    "Maiz Pisado Blanco (Casa China) x1kg",
-    "Matcha Premium N5 (GuiTea) x20gr",
-    "Mirin Japonés (Takara) x1lt",
-    "Mirin (Takara) x500ml",
-    "Brochette de Bambu 15cm (Pazmund) x100u",
-    "Palitos Brochette 15cm (Pazmund) x100un",
-    "Panko Blanco (Gochiso) x1kg",
-    "Papel de Arroz (Star Lion) x300gr",
-    "Gochujang (Bumil) x500gr",
-    "Pasta picante Gochujang (Sunchang) x1kg",
-    "Tahina Pasta de Sesamo (El Rashidi El Mizan) x700gr",
-    "Pimienta Cayena Molida (Valle Imperial) x100gr",
-    "Pimienta Sichuan en Polvo (Wang Shou Yi) x20gr",
-    "Pincho Bambu En Nudos (Pazmund) x12cm",
-    "Sake Junmai (Hakutsuru) x1800ml",
-    "Sake Junmai (Yaegaki) x1500ml",
-    "salsa de soja tradicional (Sakura) X500ml",
-    "Salsa de Soja Light (Sakura) x1lt",
-    "Salsa Hoisin (Lee Kum Kee) x397gr",
-    "Salsa Hoisin (Lee Kum Kee) x2.27kg",
-    "Salsa inglesa (Darama) x220ml",
-    "Salsa Inglesa (Cepera) x1lt",
-    "Salsa de ostra (Lee Kum Kee) x255gr",
-    "Salsa de ostras (Lee Kum Kee) x907gr",
-    "Salsa de pescado (Feng Qiu Mai) x750ml",
-    "Salsa de Soja Tradicional (Bitarwan) x1 L",
-    "Salsa de Soja Light (Bitarwan) x1lt",
-    "Salsa de soja clara (Lee Kum Kee) x1.9lt",
-    "Salsa de Soja (Vanoli) x1lt",
-    "Sriracha Hot Chili Sauce (Huy Fong) x793gr",
-    "Salsa Sriracha (Tabasco) x566gr",
-    "Semillas de Quinoa Roja (Yin Yang) x250gr",
-    "Semillas de Sésamo Integral (Casa China) x250gr",
-    "Furikake Shiso (Marumiya) x30gr",
-    "Vinagre de Arroz (Casalta) x1lt",
-    "Vinagre de arroz (Castelo) x750ml",
-    "Wasabi en Polvo (Villares) x1kg",
-]
+# La lista de articulos esta en articulos.txt, uno por linea, con el nombre
+# exacto como figura en la web. Para agregar o sacar uno se edita ese archivo.
+ARCHIVO_ARTICULOS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "articulos.txt")
+
+
+def cargar_articulos(archivo=ARCHIVO_ARTICULOS):
+    with open(archivo, encoding="utf-8") as f:
+        lineas = [l.strip() for l in f]
+    return [l for l in lineas if l and not l.startswith("#")]
+
+
+ARTICULOS = cargar_articulos()
 TEXTO_NO_DISPONIBLE = "No disponible en la web"
 TEXTO_NO_ENCONTRADO = "No encontrado"
 
