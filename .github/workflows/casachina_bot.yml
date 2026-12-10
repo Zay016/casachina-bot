@@ -2,29 +2,50 @@ name: Bot Casa China
 
 on:
   schedule:
-    # 09:00 UTC = 06:00 hora Argentina (UTC-3)
-    # El "1" al final = lunes (0=domingo, 1=lunes, ... 6=sabado)
+    # 09:00 UTC = 06:00 hora Argentina (UTC-3), los lunes
     - cron: '0 9 * * 1'
-  workflow_dispatch:  # permite correrlo manualmente desde GitHub
+  workflow_dispatch:
+  push:
+    paths:
+      - '**.py'
+      - 'articulos.txt'
+      - 'requirements*.txt'
 
 jobs:
-  scrape:
+  tests:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout del repo
-        uses: actions/checkout@v4
-
-      - name: Setup Python
-        uses: actions/setup-python@v5
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+          cache: pip
+      - run: pip install -r requirements-dev.txt
+      - run: pytest -q
 
-      - name: Instalar dependencias
-        run: pip install -r requirements.txt
-
+  scrape:
+    needs: tests
+    # En un push solo corren los tests
+    if: github.event_name != 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+      - run: pip install -r requirements.txt
       - name: Ejecutar scraper y enviar mail
         env:
           MAIL_REMITENTE: ${{ secrets.MAIL_REMITENTE }}
           MAIL_PASSWORD: ${{ secrets.MAIL_PASSWORD }}
           MAIL_DESTINATARIO: ${{ secrets.MAIL_DESTINATARIO }}
         run: python bot_casachina.py
+      - name: Guardar el Excel
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: precios-casachina
+          path: salidas/*.xlsx
+          if-no-files-found: ignore
+          retention-days: 30
