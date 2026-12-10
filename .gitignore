@@ -8,11 +8,9 @@ __pycache__/
 .env
 
 # Salidas del bot
+salidas/
 *.xlsx
 *.xls
-
-# Copia local de trabajo que se sube al servidor (identica a bot_casachina.py)
-bot_casachina_servidor.py
 
 # Script de despliegue con datos reales (proyecto, VM, usuario)
 desplegar.ps1

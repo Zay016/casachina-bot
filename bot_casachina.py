@@ -1,19 +1,11 @@
 """Bot de precios de Casa China.
 
-IMPORTANTE (2026-08-10): la tienda migro de WooCommerce (casachinaoficial.com)
-a Tiendanube (casachinaoficial.com.ar). El dominio viejo tiene el HTTPS roto y
-toda la estructura de scraping cambio, por eso el bot dejo de funcionar.
+La tienda esta en Tiendanube (casachinaoficial.com.ar). Tiendanube entrega el
+HTML ya renderizado, asi que no hace falta navegador: alcanza con urllib.
 
-Esta version scrapea el sitio nuevo. Ya NO usa Playwright: Tiendanube entrega el
-HTML renderizado desde el servidor, asi que alcanza con urllib (biblioteca
-estandar). La corrida pasa de ~1 hora a un par de minutos.
-
-TAMPOCO usa el buscador del sitio. El buscador es difuso: para un termino amplio
-devuelve cientos de resultados poco relacionados y, peor, deja afuera productos
-que si existen (asi se perdian los "Baharat 7 Especias", que estaban en la lista
-historica). En su lugar se lee el sitemap.xml, que lista el catalogo COMPLETO, se
-decide contra el que productos corresponden, y recien ahi se consulta la ficha de
-cada uno. Resultado: la busqueda es exhaustiva y no depende de como rankee la web.
+No se usa el buscador del sitio porque es difuso y deja afuera productos que
+existen. Se lee el sitemap.xml, que tiene el catalogo completo, se ubica cada
+articulo de articulos.txt y recien ahi se consulta su ficha.
 """
 
 import gzip
@@ -29,76 +21,78 @@ import urllib.error
 import urllib.request
 from datetime import datetime
 from email.message import EmailMessage
+from pathlib import Path
+from zoneinfo import ZoneInfo
 
-import pandas as pd
+from openpyxl import Workbook
+from openpyxl.styles import Font, PatternFill
 
-# Sitio nuevo (Tiendanube).
 BASE_URL = "https://www.casachinaoficial.com.ar"
 SITEMAP_URL = f"{BASE_URL}/sitemap.xml"
+ARCHIVO_ARTICULOS = Path(__file__).with_name("articulos.txt")
+CARPETA_SALIDA = Path(os.environ.get("CARPETA_SALIDA", "salidas"))
+ZONA = ZoneInfo("America/Argentina/Buenos_Aires")
 
-# Si el sitemap trae menos productos que esto, algo esta mal (web a medias,
-# bloqueo, cambio de formato). Se aborta y se avisa en vez de mandar una lista
-# incompleta. El catalogo real ronda los 1400 productos.
+# El catalogo real ronda los 1400 productos. Si el sitemap trae menos que esto
+# algo anda mal (web a medias, bloqueo, cambio de formato) y no se sigue.
 MINIMO_CATALOGO = 500
 
-# Si la proporcion de articulos sin precio supera el umbral, se considera que la
-# corrida fallo (web caida o cambio de estructura) y NO se envia la lista: se
-# manda un aviso. Con una lista de articulos exactos el listado deberia salir
-# casi entero, asi que el umbral puede ser mas exigente que antes.
+# Si mas de este porcentaje de articulos queda sin precio, la corrida se
+# considera fallida y se manda un aviso en vez de la lista.
 UMBRAL_NO_ENCONTRADO = 0.4
 
 PAUSA_ENTRE_PEDIDOS = 0.25
 REINTENTOS = 3
 
-# False -> se exporta el PRECIO DE LISTA (el numero grande de la ficha). Es el
-#          criterio con el que se armo la lista del usuario: al cruzar su archivo
-#          "EXPOR - CASA CHINA 1708.xlsx" contra el catalogo leido de ahi, dieron
-#          65 de 65 iguales en nombre y precio.
-# True  -> se exporta el precio "con Transferencia o deposito" (5% menos).
-# Ver la explicacion completa en leer_ficha().
+# False: precio de lista (el numero grande de la ficha). Es el que se usa.
+# True: precio con transferencia o deposito (5% menos). Ver leer_ficha().
 PRECIO_CON_TRANSFERENCIA = False
 
-# El precio con transferencia vive en un bloque aparte, debajo del precio grande.
 RE_PRECIO_TRANSFERENCIA = re.compile(
     r'js-payment-discount-price-product.*?(\$\s?[\d.]+,\d{2})', re.S)
 
-# Evita UnicodeEncodeError al imprimir nombres con caracteres especiales
-sys.stdout.reconfigure(encoding="utf-8")
-
-# La lista de articulos esta en articulos.txt, uno por linea, con el nombre
-# exacto como figura en la web. Para agregar o sacar uno se edita ese archivo.
-ARCHIVO_ARTICULOS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "articulos.txt")
+TEXTO_NO_DISPONIBLE = "No disponible en la web"
+TEXTO_NO_ENCONTRADO = "No encontrado"
 
 
 def cargar_articulos(archivo=ARCHIVO_ARTICULOS):
-    with open(archivo, encoding="utf-8") as f:
-        lineas = [l.strip() for l in f]
-    return [l for l in lineas if l and not l.startswith("#")]
-
-
-ARTICULOS = cargar_articulos()
-TEXTO_NO_DISPONIBLE = "No disponible en la web"
-TEXTO_NO_ENCONTRADO = "No encontrado"
+    articulos = []
+    for linea in Path(archivo).read_text(encoding="utf-8").splitlines():
+        linea = linea.strip()
+        if linea and not linea.startswith("#"):
+            articulos.append(linea)
+    return articulos
 
 
 def clave(texto):
     """Deja solo letras y numeros, sin acentos.
 
-    Sirve para emparejar el nombre del articulo con el slug de la web ignorando
-    espacios, guiones y parentesis:
+    Sirve para comparar el nombre del articulo con el slug de la web sin
+    importar espacios, guiones ni parentesis:
         'Hondashi (Ajino-moto) x500gr'  ->  hondashiajinomotox500gr
         'hondashi-ajinomoto-x500gr'     ->  hondashiajinomotox500gr
-    Asi no importa como Tiendanube haya separado la marca."""
+    """
     texto = unicodedata.normalize("NFD", (texto or "").lower())
     texto = "".join(c for c in texto if unicodedata.category(c) != "Mn")
     return re.sub(r"[^a-z0-9]", "", texto)
 
 
-def descargar(url):
-    """GET con reintentos y gzip. Devuelve el HTML o lanza la ultima excepcion.
+def parsear_precio(texto):
+    """'$23.157,89' -> 23157.89. None si no es un precio."""
+    if not texto or "$" not in texto:
+        return None
+    limpio = re.sub(r"[^\d.,]", "", texto).replace(".", "").replace(",", ".")
+    try:
+        return round(float(limpio), 2)
+    except ValueError:
+        return None
 
-    El gzip importa: cada ficha de producto pesa ~710 kB sin comprimir y ~112 kB
-    comprimida, y se consultan mas de 140 por corrida."""
+
+def descargar(url):
+    """GET con reintentos y gzip.
+
+    El gzip importa: cada ficha pesa ~710 kB sin comprimir y ~112 kB
+    comprimida, y se consultan mas de 60 por corrida."""
     ultimo_error = None
     for intento in range(1, REINTENTOS + 1):
         try:
@@ -118,14 +112,8 @@ def descargar(url):
     raise ultimo_error
 
 
-def obtener_catalogo():
-    """Devuelve {clave: slug} con TODOS los productos de la tienda.
-
-    El sitemap es la unica fuente completa: el listado /productos/ deja afuera
-    productos (se verifico que le faltaban) y el buscador es difuso. El slug
-    ('salsa-de-ostras-haday-x705gr') se genera del nombre del producto, asi que
-    comparando por clave() se ubica cada articulo sin depender del buscador."""
-    xml = descargar(SITEMAP_URL)
+def indexar_sitemap(xml):
+    """{clave: slug} de todos los productos que aparecen en el sitemap."""
     slugs = dict.fromkeys(
         re.findall(r"<loc>https?://[^<]*?/productos/([^/<]+)/?</loc>", xml))
     indice = {}
@@ -134,26 +122,16 @@ def obtener_catalogo():
     return indice
 
 
-def leer_ficha(slug):
-    """Devuelve (nombre, precio) leyendo la ficha del producto.
+def parsear_ficha(html_ficha, slug=""):
+    """Devuelve (nombre, precio_texto) a partir del HTML de una ficha.
 
-    El <title> trae el nombre tal como se muestra (que puede diferir del slug:
-    el slug dice 'nutrasem' y el nombre 'Nutra Sem').
+    El nombre sale del <title>, que puede diferir del slug (el slug dice
+    'nutrasem' y el nombre 'Nutra Sem').
 
-    Sobre el precio: desde el 2026-08-17 la web muestra DOS. Casa China subio el
-    precio de lista 5,26% y agrego un 5% de descuento por transferencia, con lo
-    cual el de transferencia quedo igual al que regia antes. Ejemplo:
-        precio de lista            $23.157,89   (meta twitter:data1)
-        con transferencia/deposito $22.000,00   (bloque js-payment-discount-...)
-
-    Se exporta el DE LISTA, que es el criterio con el que el usuario armo su
-    lista: su archivo EXPOR coincidia 65/65 con el catalogo leido de este mismo
-    meta. Los dos arroces Kometo lo confirman: no los remarcaron, y ahi el
-    archivo del usuario coincide con el de lista y NO con el de transferencia.
-    Manteniendo este criterio, cuando el local cambie precios la lista los sigue
-    sola, sin decisiones nuevas."""
-    html_ficha = descargar(f"{BASE_URL}/productos/{slug}/")
-
+    Precio: desde agosto la web muestra dos. El de lista (meta twitter:data1)
+    y uno 5% mas barato con transferencia. Se exporta el de lista, que es el
+    que coincide con la planilla de compras (65 de 65 cuando se comparo).
+    """
     m = re.search(r"<title>(.*?)</title>", html_ficha, re.S)
     nombre = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", m.group(1))).strip() if m else ""
     nombre = re.sub(r"\s*-\s*(Comprar en\s*)?CASA CHINA\s*$", "", nombre, flags=re.I).strip()
@@ -169,14 +147,14 @@ def leer_ficha(slug):
             precio = html_mod.unescape(m.group(1)).replace(" ", "").strip()
 
     if not precio or precio.lower() == "consultar":
-        # Sin precio publicado: distinguir "sin stock" de "a consultar".
+        # Sin precio publicado: distinguir "sin stock" de "a consultar"
         precio = "Consultar" if "&quot;available&quot;:true" in html_ficha else "Sin stock"
     return nombre, precio
 
 
-def scrape_casachina():
+def scrape_casachina(articulos):
     print("Leyendo el catalogo completo desde el sitemap...")
-    catalogo = obtener_catalogo()
+    catalogo = indexar_sitemap(descargar(SITEMAP_URL))
     print(f"Catalogo: {len(catalogo)} productos en la tienda")
     if len(catalogo) < MINIMO_CATALOGO:
         raise RuntimeError(
@@ -184,184 +162,177 @@ def scrape_casachina():
             f"{MINIMO_CATALOGO}). No se sigue para no armar una lista incompleta.")
 
     resultados = []
-    for i, articulo in enumerate(ARTICULOS, start=1):
+    total = len(articulos)
+    for i, articulo in enumerate(articulos, start=1):
         slug = catalogo.get(clave(articulo))
         if not slug:
-            # El articulo salio del catalogo (lo dieron de baja o le cambiaron
-            # el nombre). Se deja la fila igual, para que la exportacion mantenga
-            # siempre las mismas filas y se note el faltante.
-            print(f"{i:3}/{len(ARTICULOS)}  SIN FICHA: {articulo}")
-            resultados.append({"Productos": articulo, "Precio": TEXTO_NO_DISPONIBLE})
+            # Lo dieron de baja o le cambiaron el nombre. La fila queda igual
+            # para que la lista tenga siempre las mismas filas y se note.
+            print(f"{i:3}/{total}  SIN FICHA: {articulo}")
+            resultados.append({"producto": articulo, "precio": TEXTO_NO_DISPONIBLE})
             continue
 
         try:
-            nombre_web, precio = leer_ficha(slug)
+            nombre_web, precio = parsear_ficha(descargar(f"{BASE_URL}/productos/{slug}/"), slug)
         except Exception as e:
-            print(f"{i:3}/{len(ARTICULOS)}  ERROR ({e}): {articulo}")
-            resultados.append({"Productos": articulo, "Precio": TEXTO_NO_ENCONTRADO})
+            print(f"{i:3}/{total}  ERROR ({e}): {articulo}")
+            resultados.append({"producto": articulo, "precio": TEXTO_NO_ENCONTRADO})
             time.sleep(PAUSA_ENTRE_PEDIDOS)
             continue
 
-        # Se exporta el nombre de la lista, no el de la web: si el local le
-        # retoca la redaccion, la exportacion no cambia sola.
-        print(f"{i:3}/{len(ARTICULOS)}  {articulo} | {precio}")
+        # Va el nombre de la lista, no el de la web, asi la planilla no cambia
+        # sola si el local retoca la redaccion.
+        print(f"{i:3}/{total}  {articulo} | {precio}")
         if clave(nombre_web) != clave(articulo):
             print(f"        (en la web figura como: {nombre_web})")
-        resultados.append({"Productos": articulo, "Precio": precio})
+        resultados.append({"producto": articulo, "precio": precio})
         time.sleep(PAUSA_ENTRE_PEDIDOS)
 
-    return pd.DataFrame(resultados)
+    return resultados
+
+
+def resumir(resultados):
+    total = len(resultados)
+    no_disp = sum(1 for r in resultados if r["precio"] == TEXTO_NO_DISPONIBLE)
+    error = sum(1 for r in resultados if r["precio"] == TEXTO_NO_ENCONTRADO)
+    con_precio = sum(1 for r in resultados if parsear_precio(r["precio"]) is not None)
+    return {
+        "filas": total,
+        "con_precio": con_precio,
+        "sin_stock": total - no_disp - error - con_precio,
+        "sin_precio": error,
+        "no_disponibles": no_disp,
+    }
+
+
+def generar_excel(resultados, archivo, fecha):
+    """A1: proveedor | A2: fecha | A4: encabezados | A5 en adelante: datos."""
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Precios"
+    ws["A1"] = "Proveedor: Casa China"
+    ws["A2"] = f"Fecha: {fecha}"
+    ws["A1"].font = Font(bold=True)
+
+    for col, titulo in enumerate(["Productos", "Precio"], start=1):
+        celda = ws.cell(row=4, column=col, value=titulo)
+        celda.font = Font(bold=True, color="FFFFFF")
+        celda.fill = PatternFill("solid", fgColor="C00000")
+
+    for fila, r in enumerate(resultados, start=5):
+        ws.cell(row=fila, column=1, value=r["producto"])
+        numero = parsear_precio(r["precio"])
+        if numero is None:
+            ws.cell(row=fila, column=2, value=r["precio"])
+        else:
+            ws.cell(row=fila, column=2, value=numero).number_format = '"$" #,##0.00'
+
+    ws.column_dimensions["A"].width = 60
+    ws.column_dimensions["B"].width = 18
+    ws.freeze_panes = "A5"
+    Path(archivo).parent.mkdir(parents=True, exist_ok=True)
+    wb.save(archivo)
 
 
 def sitio_disponible(url=BASE_URL, timeout=25):
-    """Chequeo rapido: True si la web responde (aunque sea 404/403), False si el
-    dominio no resuelve, no conecta o hace timeout. Evita scrapear al vacio."""
+    """True si la web responde (aunque sea con 403/404), False si no conecta."""
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
     try:
         urllib.request.urlopen(req, timeout=timeout).close()
         return True
     except urllib.error.HTTPError:
-        # Responde con codigo de error (403/404/etc): el sitio esta vivo.
         return True
     except Exception as e:
         print(f"Web no disponible: {e}")
         return False
 
 
-def _credenciales():
-    return (os.environ["MAIL_REMITENTE"],
-            os.environ["MAIL_PASSWORD"],
-            os.environ["MAIL_DESTINATARIO"])
-
-
-def enviar_mail(nombre_archivo, resumen):
-    remitente, password, destinatario = _credenciales()
+def _enviar(asunto, cuerpo, adjunto=None):
+    remitente = os.environ["MAIL_REMITENTE"]
+    password = os.environ["MAIL_PASSWORD"]
+    destinatario = os.environ["MAIL_DESTINATARIO"]
 
     msg = EmailMessage()
-    msg["Subject"] = f"Precios Casa China - {datetime.now().strftime('%Y-%m-%d')}"
+    msg["Subject"] = asunto
     msg["From"] = remitente
     msg["To"] = destinatario
-    msg.set_content(
-        f"Adjunto el listado de precios de Casa China.\n\n"
-        f"Fecha: {datetime.now().strftime('%Y-%m-%d %H:%M')}\n"
-        f"Filas: {resumen['filas']}\n"
-        f"Con precio: {resumen['con_precio']}\n"
-        f"Sin stock o a consultar: {resumen['sin_stock']}\n"
-        f"Sin resultado: {resumen['sin_precio']}\n"
-        f"Dados de baja en la web: {resumen['no_disponibles']}\n"
-    )
-
-    with open(nombre_archivo, "rb") as f:
-        contenido = f.read()
-    msg.add_attachment(
-        contenido,
-        maintype="application",
-        subtype="vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        filename=nombre_archivo,
-    )
+    msg.set_content(cuerpo)
+    if adjunto:
+        msg.add_attachment(
+            Path(adjunto).read_bytes(),
+            maintype="application",
+            subtype="vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            filename=Path(adjunto).name,
+        )
 
     with smtplib.SMTP_SSL("smtp.gmail.com", 465) as smtp:
         smtp.login(remitente, password)
         smtp.send_message(msg)
-
     print(f"Mail enviado a {destinatario}")
 
 
-def enviar_alerta(mensaje):
-    """Aviso corto (sin adjunto) cuando NO se pudieron obtener precios.
-    Evita mandar una lista llena de 'No encontrado'."""
-    remitente, password, destinatario = _credenciales()
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    sin_mail = "--sin-mail" in argv
+    ahora = datetime.now(ZONA)
+    hoy = ahora.strftime("%Y-%m-%d")
 
-    msg = EmailMessage()
-    msg["Subject"] = (f"[ATENCION] Precios Casa China NO actualizados - "
-                      f"{datetime.now().strftime('%Y-%m-%d')}")
-    msg["From"] = remitente
-    msg["To"] = destinatario
-    msg.set_content(
-        f"{mensaje}\n\n"
-        f"Fecha: {datetime.now().strftime('%Y-%m-%d %H:%M')}\n\n"
-        f"(No se adjunta lista porque los datos no son validos. "
-        f"Se reintentara en la proxima corrida programada.)\n"
-    )
+    def alerta(mensaje):
+        print(mensaje)
+        if not sin_mail:
+            _enviar(
+                f"[ATENCION] Precios Casa China NO actualizados - {hoy}",
+                f"{mensaje}\n\nFecha: {ahora:%Y-%m-%d %H:%M}\n\n"
+                "No se adjunta lista porque los datos no son validos. "
+                "Se reintenta en la proxima corrida.\n",
+            )
+        return 1
 
-    with smtplib.SMTP_SSL("smtp.gmail.com", 465) as smtp:
-        smtp.login(remitente, password)
-        smtp.send_message(msg)
+    if not sitio_disponible():
+        return alerta(f"La web de Casa China ({BASE_URL}) no esta respondiendo, "
+                      "asi que hoy NO se actualizaron los precios.")
 
-    print(f"Alerta enviada a {destinatario}")
+    try:
+        resultados = scrape_casachina(cargar_articulos())
+    except Exception as e:
+        return alerta("El bot de Casa China no pudo leer el catalogo de la web y hoy "
+                      f"NO actualizo los precios.\n\nDetalle: {e}")
 
+    resumen = resumir(resultados)
+    total = resumen["filas"]
+    faltantes = total - resumen["con_precio"]
+    if total == 0 or faltantes / total >= UMBRAL_NO_ENCONTRADO:
+        return alerta(
+            f"El bot de Casa China no pudo obtener precios validos: {faltantes} de "
+            f"{total} articulos quedaron sin precio ({resumen['no_disponibles']} sin "
+            f"ficha en la web, {resumen['sin_precio']} con error de lectura). "
+            "Puede que la web este caida o haya cambiado. Revisar el bot.")
 
-def generar_excel(df, nombre_archivo, fecha):
-    """A1: proveedor | A2: fecha | A3: vacia | A4: encabezados | A5+: datos."""
-    with pd.ExcelWriter(nombre_archivo, engine="openpyxl") as writer:
-        df.to_excel(writer, index=False, startrow=3)
-        ws = writer.sheets["Sheet1"]
-        ws["A1"] = "Proveedor: Casa China"
-        ws["A2"] = f"Fecha: {fecha}"
-        ws.column_dimensions["A"].width = 60
-        ws.column_dimensions["B"].width = 18
+    if resumen["no_disponibles"]:
+        print(f"AVISO: {resumen['no_disponibles']} articulo(s) ya no figuran en la web. "
+              "Revisar si los dieron de baja o les cambiaron el nombre.")
+
+    archivo = CARPETA_SALIDA / f"Casa China {hoy}.xlsx"
+    generar_excel(resultados, archivo, hoy)
+    print(f"\nArchivo generado: {archivo} ({total} filas)")
+    print(f"Con precio: {resumen['con_precio']} | Sin stock/consultar: {resumen['sin_stock']} | "
+          f"Error de lectura: {resumen['sin_precio']} | Sin ficha: {resumen['no_disponibles']}")
+
+    if not sin_mail:
+        _enviar(
+            f"Precios Casa China - {hoy}",
+            "Adjunto el listado de precios de Casa China.\n\n"
+            f"Fecha: {ahora:%Y-%m-%d %H:%M}\n"
+            f"Filas: {total}\n"
+            f"Con precio: {resumen['con_precio']}\n"
+            f"Sin stock o a consultar: {resumen['sin_stock']}\n"
+            f"Sin resultado: {resumen['sin_precio']}\n"
+            f"Dados de baja en la web: {resumen['no_disponibles']}\n",
+            archivo,
+        )
+    return 0
 
 
 if __name__ == "__main__":
-    # 1) Chequeo previo: si la web no responde, avisar y salir.
-    if not sitio_disponible():
-        print("La web de Casa China no responde. No se scrapea ni se envia lista.")
-        enviar_alerta(
-            f"La web de Casa China ({BASE_URL}) no esta respondiendo, "
-            f"por lo que hoy NO se pudieron actualizar los precios."
-        )
-        sys.exit(0)
-
-    try:
-        df_resultados = scrape_casachina()
-    except Exception as e:
-        # Ej: el sitemap vino corto o cambio de formato. Avisar en vez de morir
-        # en silencio o mandar una lista incompleta.
-        print(f"La corrida se cayo: {e}")
-        enviar_alerta(
-            f"El bot de Casa China no pudo leer el catalogo de la web y hoy NO "
-            f"actualizo los precios.\n\nDetalle tecnico: {e}"
-        )
-        sys.exit(0)
-
-    total = len(df_resultados)
-    no_disp = int((df_resultados["Precio"] == TEXTO_NO_DISPONIBLE).sum()) if total else 0
-    sin_precio = int((df_resultados["Precio"] == TEXTO_NO_ENCONTRADO).sum()) if total else 0
-    con_precio = int(df_resultados["Precio"].str.startswith("$").sum()) if total else 0
-    sin_stock = total - no_disp - sin_precio - con_precio
-
-    # 2) Guardia final: la lista es de articulos exactos, asi que casi todos
-    #    deberian traer precio. Si faltan demasiados, algo se rompio (web caida
-    #    a mitad, cambio de estructura, o el local renombro medio catalogo) y
-    #    conviene avisar en vez de mandar una exportacion a medias.
-    faltantes = total - con_precio
-    if total == 0 or faltantes / total >= UMBRAL_NO_ENCONTRADO:
-        print(f"Corrida fallida: {faltantes}/{total} sin precio. No se envia la lista.")
-        enviar_alerta(
-            f"El bot de Casa China no pudo obtener precios validos: "
-            f"{faltantes} de {total} articulos quedaron sin precio "
-            f"({no_disp} sin ficha en la web, {sin_precio} con error de lectura). "
-            f"Puede que la web este caida o haya cambiado su estructura. Revisar el bot."
-        )
-        sys.exit(0)
-
-    # Aviso suave: la exportacion sale igual, pero conviene revisar la lista.
-    if no_disp:
-        print(f"AVISO: {no_disp} articulo(s) ya no figuran en la web. "
-              f"Revisar si los dieron de baja o les cambiaron el nombre.")
-
-    fecha = datetime.now().strftime("%Y-%m-%d")
-    nombre_archivo = "precios_casachina.xlsx"
-    generar_excel(df_resultados, nombre_archivo, fecha)
-
-    print(f"\nArchivo generado: {nombre_archivo} ({total} filas)")
-    print(f"Con precio: {con_precio} | Sin stock/consultar: {sin_stock} | "
-          f"Error de lectura: {sin_precio} | Sin ficha en la web: {no_disp}")
-
-    enviar_mail(nombre_archivo, {
-        "filas": total,
-        "con_precio": con_precio,
-        "sin_stock": sin_stock,
-        "sin_precio": sin_precio,
-        "no_disponibles": no_disp,
-    })
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.exit(main())
