@@ -1,7 +1,7 @@
 # Bot de precios — Casa China
 
-Bot en Python que arma todos los días la lista de precios de un proveedor mayorista y la
-manda por correo en un Excel. Corre solo en una VM de Google Cloud.
+Bot en Python que arma la lista de precios de un proveedor mayorista y la manda por correo
+en un Excel. Corre solo en una VM de Google Cloud.
 
 Es el proyecto hermano de [piaf-bot](https://github.com/Zay016/piaf-bot), pero terminó
 siendo bastante más interesante, porque hubo que **reescribirlo entero** cuando el
@@ -21,8 +21,8 @@ así que no hace falta un navegador headless. Alcanza con la biblioteca estánda
 
 **2. El buscador del sitio → el `sitemap.xml`.** Esta fue la decisión que más cambió el
 resultado. El buscador de la tienda es difuso: para un término amplio devuelve cientos de
-resultados poco relacionados y —lo grave— **deja afuera productos que sí existen**. Así se
-venían perdiendo artículos de la lista histórica sin que nadie lo notara.
+resultados poco relacionados y, lo grave, **deja afuera productos que sí existen**. Así se
+venían perdiendo artículos de la lista sin que nadie lo notara.
 
 La solución fue dar vuelta el enfoque: en vez de preguntarle a la web qué encuentra, se lee
 el `sitemap.xml`, que lista el catálogo **completo**, se decide localmente qué productos
@@ -36,43 +36,56 @@ corresponden y recién ahí se consulta la ficha de cada uno.
         systemd timer (07:30 ART)
                   │
                   ▼
+       ¿La web responde?  ── no ──►  mail de aviso
+                  │
+                  ▼
           Leer sitemap.xml            ◄── catálogo completo
                   │
                   ▼
-     Matchear contra la lista de productos
-       (normalización de texto, sin tildes,
-        comparación por clave)
+   Ubicar cada artículo de articulos.txt
+     (normalización de texto, sin tildes,
+      comparación por clave)
                   │
                   ▼
-       Consultar la ficha de cada producto
-        (todas las presentaciones y precios)
+     Consultar la ficha de cada artículo
                   │
                   ▼
-            pandas → Excel
+   ¿Faltan demasiados precios? ── sí ──►  mail de aviso
                   │
                   ▼
-          SMTP → correo con adjunto
+          openpyxl → Excel
+                  │
+                  ▼
+       SMTP → correo con adjunto
 ```
 
 ## Detalles que importan
 
-- **Guarda de mínimos.** Si el sitemap trae menos productos de los esperados, el bot
-  **aborta y avisa** en vez de mandar una lista incompleta. Una lista de precios a medias
-  es peor que ninguna: alguien compra con datos viejos.
+- **La lista vive en [`articulos.txt`](articulos.txt).** Un artículo por línea, con el
+  nombre exacto como figura en la web (marca y presentación). Agregar o sacar un producto
+  no requiere tocar código.
 - **Comparación por clave normalizada.** Los nombres se pasan a minúsculas, se les quitan
-  tildes y signos, y recién ahí se comparan. Así "Fideos Harusame" matchea aunque en la web
-  esté escrito distinto.
-- **Todas las presentaciones.** Se carga el nombre del producto sin gramaje y el bot trae
-  todas las variantes con su precio actual. Agregar un producto nuevo es agregar una línea
-  a una lista.
-- **Credenciales fuera del código:** `os.environ`, con un `.env` de permisos restringidos
-  en el servidor.
+  tildes y signos, y recién ahí se comparan con el slug de la web. Así
+  `Hondashi (Ajino-moto) x500gr` encuentra `hondashi-ajinomoto-x500gr`.
+- **Guardas para no mandar basura.** Si la web no responde, si el sitemap trae menos
+  productos de los esperados o si más del 40% de los artículos queda sin precio, no se
+  manda la lista: llega un mail de aviso. Una lista de precios a medias es peor que
+  ninguna, porque alguien compra con datos viejos.
+- **Filas fijas.** Si un artículo desaparece de la web, la fila queda igual con
+  "No disponible en la web", así el faltante se nota en vez de pasar desapercibido.
+- **Precio de lista vs. transferencia.** Desde agosto la ficha muestra dos precios. Se
+  exporta el de lista, que es el que coincide con la planilla de compras. Se puede cambiar
+  con `PRECIO_CON_TRANSFERENCIA`.
+- **Precios como número** en el Excel, para poder ordenar y hacer cuentas.
+- **Credenciales fuera del código:** variables de entorno, con un `.env` de permisos
+  restringidos en el servidor.
 
 ## Ejecución
 
 ```bash
 pip install -r requirements.txt
-python bot_casachina.py
+python bot_casachina.py             # scrapea y manda el mail
+python bot_casachina.py --sin-mail  # solo arma el Excel en salidas/
 ```
 
 | Variable | Para qué |
@@ -80,17 +93,35 @@ python bot_casachina.py
 | `MAIL_REMITENTE` | Casilla desde la que se envía |
 | `MAIL_PASSWORD` | Contraseña de aplicación |
 | `MAIL_DESTINATARIO` | Quién recibe el Excel |
+| `CARPETA_SALIDA` | Opcional. Dónde se guarda el Excel (por defecto `salidas/`) |
+
+Si algo falla, el bot manda el aviso y termina con código 1, así queda marcado en rojo en
+Actions o en `systemctl status`.
+
+## Tests
+
+```bash
+pip install -r requirements-dev.txt
+pytest
+```
+
+Usan HTML y sitemaps de ejemplo, así que corren sin internet. También corren solos en
+GitHub Actions con cada cambio.
 
 ## Despliegue
 
-`desplegar.ps1` automatiza la subida a la VM de Google Cloud: hace backup de la versión
-anterior, copia por `scp`, **prueba la corrida en el servidor sin mandar el mail** y
-muestra el estado del `systemd timer`. Si la prueba falla, la versión vieja sigue intacta.
+[`desplegar.example.ps1`](desplegar.example.ps1) automatiza la subida a la VM de Google
+Cloud: hace backup de la versión anterior, copia por `scp`, **prueba la corrida en el
+servidor sin mandar el mail** y muestra el estado del `systemd timer`. Si la prueba falla,
+restaura la versión anterior.
+
+Se copia como `desplegar.ps1` (que está en el `.gitignore`) y se completan los datos de la
+VM.
 
 ## Stack
 
-`Python` · `urllib` · `pandas` · `openpyxl` · `smtplib` · `Google Cloud Compute Engine` ·
-`systemd` · `PowerShell`
+`Python` · `urllib` · `openpyxl` · `smtplib` · `pytest` · `GitHub Actions` ·
+`Google Cloud Compute Engine` · `systemd` · `PowerShell`
 
 ---
 
